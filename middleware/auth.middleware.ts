@@ -1,6 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
-import { AppConfig } from "../config/app.config";
+import { AuthError, bearerFrom, verifyAccessToken } from "../services/authTokens";
 
 // Extend Express Request to include user data
 declare global {
@@ -11,151 +10,98 @@ declare global {
         email: string;
         type: string;
         role?: string;
+        sid?: string;
       };
     }
   }
 }
 
 /**
- * Middleware to verify JWT token
+ * Verify the bearer access token AND the live session state (H2):
+ * account exists, not banned, token version current, session not revoked.
+ *
+ * Only the Authorization header is accepted. Cookies are deliberately ignored so a
+ * cross-site request can never be authenticated by an ambient cookie (CSRF).
  */
-export const authenticateToken = (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): void => {
+export const authenticateToken = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  const token = bearerFrom(req.headers.authorization);
+  if (!token) {
+    res.status(401).json({ ok: false, message: "Token d'authentification manquant" });
+    return;
+  }
   try {
-    // Get token from header or cookie
-    const authHeader = req.headers.authorization;
-    const token = authHeader?.startsWith("Bearer ")
-      ? authHeader.split(" ")[1]
-      : req.cookies?.token;
-
-    console.log("🔐 Auth middleware - Authorization header:", authHeader ? "Present" : "Missing");
-    console.log("🔐 Auth middleware - Token from cookie:", req.cookies?.token ? "Present" : "Missing");
-
-    if (!token) {
-      console.log("❌ Auth middleware - No token found");
-      res.status(401).json({
-        ok: false,
-        message: "Token d'authentification manquant",
-      });
-      return;
-    }
-
-    // Verify token
-    const decoded = jwt.verify(token, AppConfig.JwtSecret) as {
-      id: string;
-      email: string;
-      type: string;
-      role?: string;
-    };
-
-    console.log("✅ Auth middleware - Token verified, user:", decoded.email, "type:", decoded.type, "role:", decoded.role);
-
-    // Attach user data to request
+    const principal = await verifyAccessToken(token);
     req.user = {
-      id: decoded.id,
-      email: decoded.email,
-      type: decoded.type,
-      role: decoded.role,
+      id: principal.id,
+      email: principal.email,
+      type: principal.type,
+      role: principal.role,
+      sid: principal.sid,
     };
-
     next();
   } catch (error) {
-    console.error("❌ Auth middleware error:", error);
-    if (error instanceof jwt.JsonWebTokenError) {
-      res.status(401).json({
-        ok: false,
-        message: "Token invalide ou expiré",
-      });
+    if (error instanceof AuthError) {
+      res.status(error.status).json({ ok: false, message: error.message, code: error.code });
       return;
     }
-
-    res.status(500).json({
-      ok: false,
-      message: "Erreur lors de la vérification du token",
-    });
+    req.logger?.error?.({ error, msg: "Auth middleware failure" });
+    res.status(500).json({ ok: false, message: "Erreur lors de la vérification du token" });
   }
+};
+
+/**
+ * Like authenticateToken, but lets anonymous requests through (req.user stays undefined).
+ * An invalid token is still rejected.
+ */
+export const optionalAuth = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!bearerFrom(req.headers.authorization)) {
+    next();
+    return;
+  }
+  await authenticateToken(req, res, next);
 };
 
 /**
  * Middleware to check if user is admin
  */
-export const requireAdmin = (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): void => {
+export const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
   if (!req.user) {
-    res.status(401).json({
-      ok: false,
-      message: "Authentification requise",
-    });
+    res.status(401).json({ ok: false, message: "Authentification requise" });
     return;
   }
-
   if (req.user.type !== "user" || req.user.role !== "admin") {
-    res.status(403).json({
-      ok: false,
-      message: "Accès refusé. Droits administrateur requis.",
-    });
+    res.status(403).json({ ok: false, message: "Accès refusé. Droits administrateur requis." });
     return;
   }
-
   next();
 };
 
 /**
  * Middleware to check if user is seller (client)
  */
-export const requireSeller = (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): void => {
+export const requireSeller = (req: Request, res: Response, next: NextFunction): void => {
   if (!req.user) {
-    res.status(401).json({
-      ok: false,
-      message: "Authentification requise",
-    });
+    res.status(401).json({ ok: false, message: "Authentification requise" });
     return;
   }
-
   if (req.user.type !== "user" || req.user.role === "admin") {
-    res.status(403).json({
-      ok: false,
-      message: "Accès refusé. Compte vendeur requis.",
-    });
+    res.status(403).json({ ok: false, message: "Accès refusé. Compte vendeur requis." });
     return;
   }
-
   next();
 };
 
 /**
  * Middleware to check if user is workshop
  */
-export const requireWorkshop = (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): void => {
+export const requireWorkshop = (req: Request, res: Response, next: NextFunction): void => {
   if (!req.user) {
-    res.status(401).json({
-      ok: false,
-      message: "Authentification requise",
-    });
+    res.status(401).json({ ok: false, message: "Authentification requise" });
     return;
   }
-
   if (req.user.type !== "workshop") {
-    res.status(403).json({
-      ok: false,
-      message: "Accès refusé. Compte atelier requis.",
-    });
+    res.status(403).json({ ok: false, message: "Accès refusé. Compte atelier requis." });
     return;
   }
-
   next();
 };

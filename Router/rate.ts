@@ -132,7 +132,7 @@ router.post("/", authenticateToken, requireSeller, async (req: Request, res: Res
     console.error("Error creating/updating rate:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -178,7 +178,7 @@ router.get("/workshop/:id", async (req: Request, res: Response) => {
     console.error("Error fetching rates:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -224,7 +224,7 @@ router.get("/user/:id", async (req: Request, res: Response) => {
     console.error("Error fetching rates:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -275,7 +275,7 @@ router.get("/workshop/:id/my-rate", authenticateToken, requireSeller, async (req
     console.error("Error fetching user rate:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -315,7 +315,7 @@ router.get("/workshop/:id/can-rate", authenticateToken, requireSeller, async (re
     console.error("Error checking if user can rate:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -366,7 +366,7 @@ router.get("/user/:id/my-rate", authenticateToken, requireSeller, async (req: Re
     console.error("Error fetching user rate:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -409,7 +409,7 @@ router.get("/user/:id/can-rate", authenticateToken, requireSeller, async (req: R
     console.error("Error checking if user can rate:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });

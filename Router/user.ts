@@ -3,6 +3,7 @@ import type { Request, Response } from "express";
 import { User } from "../Models/User";
 import { Workshop } from "../Models/Workshop";
 import { authenticateToken } from "../middleware/auth.middleware";
+import { PRIVATE_ACCOUNT_FIELDS } from "../utils/publicFields";
 
 const router = Router();
 
@@ -15,7 +16,8 @@ router.get("/certified-sellers", async (req: Request, res: Response) => {
       certifie: true,
       status: true
     })
-      .select('-password')
+      // Only what the certified-sellers page shows (no exact GPS position, no device data).
+      .select("firstName lastName email phone certifie profileImage locationCity locationRegion createdAt")
       .sort({ firstName: 1, lastName: 1 })
       .lean();
 
@@ -30,7 +32,7 @@ router.get("/certified-sellers", async (req: Request, res: Response) => {
     console.error("Get certified sellers error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -84,7 +86,7 @@ router.post("/push-token", authenticateToken, async (req: Request, res: Response
     console.error("Error saving push token:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });

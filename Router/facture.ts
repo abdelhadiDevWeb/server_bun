@@ -36,7 +36,7 @@ router.get("/", authenticateToken, requireWorkshop, async (req: Request, res: Re
     console.error("Get factures error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -110,7 +110,7 @@ router.post("/", authenticateToken, requireWorkshop, async (req: Request, res: R
     console.error("Create facture error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });

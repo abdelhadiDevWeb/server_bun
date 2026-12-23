@@ -7,6 +7,16 @@ import sharp from "sharp";
 
 const router = Router();
 
+const WIDTHS = [160, 320, 480, 640, 960, 1280, 1920];
+const QUALITIES = [50, 65, 75, 85];
+const MAX_CONCURRENT_RESIZES = Math.max(1, Number(process.env.MAX_CONCURRENT_RESIZES) || 4);
+let active = 0;
+
+/** Closest allowed value (exported for tests). */
+export function snap(value: number, allowed: number[]): number {
+  return allowed.reduce((best, v) => (Math.abs(v - value) < Math.abs(best - value) ? v : best), allowed[0]);
+}
+
 const uploadsRoot = path.resolve(process.cwd(), "uploads");
 const cacheRoot = path.join(uploadsRoot, "_cache");
 
@@ -48,8 +58,9 @@ router.get("/image", async (req: Request, res: Response) => {
       return res.status(400).json({ ok: false, message: "path required" });
     }
 
-    const width = Math.min(2000, Math.max(64, Number(req.query.w) || 960));
-    const quality = Math.min(95, Math.max(40, Number(req.query.q) || 75));
+    // H4: snap to a fixed set → at most |WIDTHS| x |QUALITIES| cached variants per image.
+    const width = snap(Number(req.query.w) || 960, WIDTHS);
+    const quality = snap(Number(req.query.q) || 75, QUALITIES);
 
     const sourcePath = resolveSourceFile(rawPath);
     if (!sourcePath) {
@@ -62,18 +73,27 @@ router.get("/image", async (req: Request, res: Response) => {
 
     const cached = cacheFilePath(sourcePath, width, quality);
     if (!existsSync(cached)) {
-      await sharp(sourcePath)
-        .rotate()
-        .resize({ width, withoutEnlargement: true })
-        .webp({ quality })
-        .toFile(cached);
+      if (active >= MAX_CONCURRENT_RESIZES) {
+        res.setHeader("Retry-After", "1");
+        return res.status(503).json({ ok: false, message: "busy" });
+      }
+      active++;
+      try {
+        await sharp(sourcePath, { limitInputPixels: 50_000_000 })
+          .rotate()
+          .resize({ width, withoutEnlargement: true })
+          .webp({ quality })
+          .toFile(cached);
+      } finally {
+        active--;
+      }
     }
 
     const cacheName = path.basename(cached);
     return res.redirect(302, `/uploads/_cache/${cacheName}`);
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "image resize failed";
-    return res.status(500).json({ ok: false, message });
+    console.error("image resize failed:", err instanceof Error ? err.message : err);
+    return res.status(500).json({ ok: false, message: "image resize failed" });
   }
 });
 

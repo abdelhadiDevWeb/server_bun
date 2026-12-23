@@ -4,6 +4,7 @@ import { Workshop } from "../Models/Workshop";
 import { CachingService } from "../services/cachingService";
 import { logger } from "../utils/logger";
 import mongoose from "mongoose";
+import { PRIVATE_ACCOUNT_FIELDS } from "../utils/publicFields";
 
 const router = Router();
 
@@ -39,7 +40,7 @@ router.get("/active", async (req: Request, res: Response) => {
     });
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -52,7 +53,7 @@ router.get("/active", async (req: Request, res: Response) => {
 router.get("/all", async (_req: Request, res: Response) => {
   try {
     const workshops = await Workshop.find()
-      .select('-password')
+      .select(PRIVATE_ACCOUNT_FIELDS)
       .sort({ certifie: -1, name: 1 })
       .lean();
 
@@ -70,7 +71,7 @@ router.get("/all", async (_req: Request, res: Response) => {
     });
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -88,7 +89,7 @@ router.get("/:id", async (req: Request, res: Response) => {
     }
 
     const workshop = await Workshop.findById(id)
-      .select('-password')
+      .select(PRIVATE_ACCOUNT_FIELDS)
       .lean();
 
     if (!workshop) {
@@ -109,7 +110,7 @@ router.get("/:id", async (req: Request, res: Response) => {
     console.error("Get workshop by ID error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });

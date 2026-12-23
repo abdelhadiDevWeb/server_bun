@@ -68,7 +68,7 @@ router.get("/admin/new-register/unread", authenticateToken, requireAdmin, async 
     });
   } catch (err: any) {
     console.error("Get admin new-register unread notifications error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
@@ -117,7 +117,7 @@ router.get("/", authenticateToken, async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error("Get notifications error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
@@ -207,7 +207,7 @@ router.put("/:id/read", authenticateToken, async (req: Request, res: Response) =
     return res.status(200).json({ ok: true, message: "Notification marquÃ©e comme lue", notification: notification.toJSON() });
   } catch (err: any) {
     console.error("Mark notification as read error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
@@ -263,7 +263,7 @@ router.put("/read-all", authenticateToken, async (req: Request, res: Response) =
     return res.status(200).json({ ok: true, message: "Toutes les notifications ont Ã©tÃ© marquÃ©es comme lues" });
   } catch (err: any) {
     console.error("Mark all notifications as read error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
@@ -295,7 +295,7 @@ router.put("/read-all-messages", authenticateToken, async (req: Request, res: Re
     return res.status(200).json({ ok: true, message: "Toutes les notifications de message ont Ã©tÃ© marquÃ©es comme lues" });
   } catch (err: any) {
     console.error("Mark all message notifications as read error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
@@ -333,7 +333,7 @@ router.put("/read-chat-messages/:otherUserId", authenticateToken, async (req: Re
     return res.status(200).json({ ok: true, message: "Notifications de message marquÃ©es comme lues" });
   } catch (err: any) {
     console.error("Mark chat message notifications as read error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
@@ -382,7 +382,7 @@ router.get("/unread-counts", authenticateToken, async (req: Request, res: Respon
     });
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });

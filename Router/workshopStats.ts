@@ -145,7 +145,7 @@ router.get(
       console.error("Get workshop statistics error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -219,7 +219,7 @@ router.get(
       console.error("Get today's appointments error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }

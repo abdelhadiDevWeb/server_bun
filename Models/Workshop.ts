@@ -13,8 +13,10 @@ const WorkshopSchema = new Schema(
       required: true,
     },
     status: { type: Boolean, default: false },
-    verfie: { type: Boolean, default: true },
-    certifie: { type: Boolean, default: true },
+    /** Email verified (set by /auth/verify-email). Was `default: true`, which skipped email verification. */
+    verfie: { type: Boolean, default: false },
+    /** Certified badge — granted by an admin (PATCH /admin/workshops/:id/certifie). */
+    certifie: { type: Boolean, default: false },
     price_visit_mec: { type: Number, default: null },
     price_visit_paint: { type: Number, default: null },
     /** Google Maps pin / geocoded workshop location */
@@ -35,6 +37,10 @@ const WorkshopSchema = new Schema(
     platform: { type: String, enum: ['ios', 'android'], default: null },
     deviceId: { type: String, default: null },
     pushTokenUpdatedAt: { type: Date, default: null },
+    /** Incremented on password change/reset or "log out everywhere" — invalidates every issued token. */
+    tokenVersion: { type: Number, default: 0 },
+    /** Account blocked by an administrator (enforced on login and on every authenticated request). */
+    banned: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
@@ -46,9 +52,12 @@ WorkshopSchema.virtual("id").get(function (this: any) {
 WorkshopSchema.set("toJSON", {
   virtuals: true,
   versionKey: false,
-  transform: (_doc, ret) => {
+  transform: (_doc, ret: any) => {
     delete ret._id;
     delete ret.password;
+    delete ret.pushToken;
+    delete ret.deviceId;
+    delete ret.tokenVersion;
     return ret;
   },
 });

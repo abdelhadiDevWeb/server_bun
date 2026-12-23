@@ -14,11 +14,11 @@ const CarSchema = new Schema(
     },
     images: [{ type: String, required: true }], // Array of image paths
     owner: { type: Schema.Types.ObjectId, ref: 'User', required: true }, // Reference to User (seller)
-    vin: { 
-      type: String, 
+    vin: {
+      type: String,
       trim: true,
       uppercase: true,
-      default: null 
+      // No default: a car without VIN simply has no `vin` field (see unique index below).
     }, // Vehicle Identification Number
     vinData: { 
       type: Schema.Types.Mixed, 
@@ -128,7 +128,13 @@ CarSchema.index({ owner: 1, createdAt: -1 }); // User's cars
 CarSchema.index({ brand: 1, model: 1, status: 1 }); // Brand/model search
 CarSchema.index({ price: 1, status: 1 }); // Price filtering
 CarSchema.index({ year: 1, km: 1, status: 1 }); // Year/mileage filtering
-CarSchema.index({ vin: 1 }, { unique: true, sparse: true }); // VIN uniqueness
+// VIN uniqueness only when a VIN is present. The previous `sparse` index still indexed
+// `vin: null`, so only ONE car without VIN could exist. Existing databases: run
+// migrations/002_vin_partial_index.js to replace the old index.
+CarSchema.index(
+  { vin: 1 },
+  { unique: true, name: "vin_unique_when_present", partialFilterExpression: { vin: { $type: "string" } } }
+);
 
 CarSchema.set("toJSON", {
   virtuals: true,

@@ -19,6 +19,8 @@ import { Color } from "../Models/Color";
 import { AbonnementSponsor } from "../Models/AbonnementSponsor";
 import { CachingService } from "../services/cachingService";
 import { Sponsor } from "../Models/Sponsor";
+import { safeUnlinkUpload } from "../utils/uploadPaths";
+import { revokeAllSessions } from "../services/authTokens";
 
 const router = Router();
 
@@ -156,7 +158,7 @@ router.patch("/users/:id/status", authenticateToken, requireAdmin, async (req: R
       });
     }
 
-    console.log("✅ User status updated successfully:", user.email);
+    console.log("✅ User status updated:", String(user._id));
 
     // Map _id to id
     const userWithId = {
@@ -337,7 +339,7 @@ router.patch("/workshops/:id/status", authenticateToken, requireAdmin, async (re
       });
     }
 
-    console.log("✅ Workshop status updated successfully:", workshop.email);
+    console.log("✅ Workshop status updated:", String(workshop._id));
 
     // Bust the cached active workshops list so the change is visible immediately
     // (otherwise /workshop/active keeps returning the stale list for up to TTL).
@@ -985,14 +987,7 @@ router.post("/profile/image", authenticateToken, requireAdmin, uploadUserImageSi
 
     // Delete old profile image if exists
     if (user.profileImage) {
-      const oldImagePath = path.join(process.cwd(), user.profileImage);
-      if (fs.existsSync(oldImagePath)) {
-        try {
-          fs.unlinkSync(oldImagePath);
-        } catch (err) {
-          console.error("Error deleting old profile image:", err);
-        }
-      }
+      await safeUnlinkUpload(user.profileImage, ["users_images"]);
     }
 
     // Save new profile image path
@@ -1394,20 +1389,7 @@ router.delete("/cars/:id", authenticateToken, requireAdmin, async (req: Request,
 
     // Delete car images
     if (car.images && car.images.length > 0) {
-      car.images.forEach((imagePath: string) => {
-        const relativeImagePath = imagePath.startsWith('/uploads/') 
-          ? imagePath.substring('/uploads/'.length) 
-          : imagePath.replace(/^\/uploads\//, '');
-        const fullPath = path.join(process.cwd(), 'uploads', relativeImagePath);
-        
-        if (fs.existsSync(fullPath)) {
-          try {
-            fs.unlinkSync(fullPath);
-          } catch (err) {
-            console.error("Error deleting image file:", err);
-          }
-        }
-      });
+      await Promise.all(car.images.map((p: string) => safeUnlinkUpload(p, ["images"])));
     }
 
     // Delete related appointments
@@ -1859,6 +1841,38 @@ router.delete("/sponsor-plans/:id", authenticateToken, requireAdmin, async (req:
       ok: false,
       message: "Erreur lors de la suppression du plan de sponsor",
     });
+  }
+});
+
+/**
+ * Ban / unban an account (H2). A ban revokes every session immediately and blocks login.
+ * PUT /api/admin/accounts/:type/:id/ban   body: { banned: boolean }
+ */
+router.put("/accounts/:type/:id/ban", authenticateToken, requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const { type, id } = req.params;
+    if (type !== "user" && type !== "workshop") {
+      return res.status(400).json({ ok: false, message: "Type de compte invalide" });
+    }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ ok: false, message: "ID invalide" });
+    }
+    if (typeof req.body?.banned !== "boolean") {
+      return res.status(400).json({ ok: false, message: "Champ 'banned' (booléen) requis" });
+    }
+    if (type === "user" && id === req.user?.id) {
+      return res.status(400).json({ ok: false, message: "Vous ne pouvez pas vous suspendre vous-même" });
+    }
+    const Model: any = type === "workshop" ? Workshop : User;
+    const updated = await Model.findByIdAndUpdate(id, { banned: req.body.banned }, { new: true })
+      .select("_id banned")
+      .lean();
+    if (!updated) return res.status(404).json({ ok: false, message: "Compte introuvable" });
+    if (req.body.banned) await revokeAllSessions(id, type, "banned_by_admin");
+    return res.status(200).json({ ok: true, banned: updated.banned });
+  } catch (err: any) {
+    console.error("Ban account error:", err?.message);
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 

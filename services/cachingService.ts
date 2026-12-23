@@ -108,7 +108,7 @@ export class CachingService {
 
       // Query database
       const workshops = await Workshop.find({ status: true })
-        .select('-password')
+        .select("-password -pushToken -deviceId -platform -pushTokenUpdatedAt -tokenVersion -banned")
         .sort({ certifie: -1, name: 1 })
         .lean();
 

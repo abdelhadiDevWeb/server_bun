@@ -24,6 +24,10 @@ const UserSchema = new Schema(
     platform: { type: String, enum: ['ios', 'android'], default: null },
     deviceId: { type: String, default: null },
     pushTokenUpdatedAt: { type: Date, default: null },
+    /** Incremented on password change/reset or "log out everywhere" — invalidates every issued token. */
+    tokenVersion: { type: Number, default: 0 },
+    /** Account blocked by an administrator (enforced on login and on every authenticated request). */
+    banned: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
@@ -35,9 +39,12 @@ UserSchema.virtual("id").get(function (this: any) {
 UserSchema.set("toJSON", {
   virtuals: true,
   versionKey: false,
-  transform: (_doc, ret) => {
+  transform: (_doc, ret: any) => {
     delete ret._id;
     delete ret.password;
+    delete ret.pushToken;
+    delete ret.deviceId;
+    delete ret.tokenVersion;
     return ret;
   },
 });

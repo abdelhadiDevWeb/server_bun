@@ -1,0 +1,28 @@
+name: API CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Security/regression suite: isolated in-memory MongoDB, no network services, email mocked.
+      - run: npm test
+      # Pre-existing type errors are tracked in docs/audits; fail only on new ones once the backlog is cleared.
+      - name: Typecheck (informational)
+        run: npm run typecheck || echo "::warning::TypeScript errors present (see docs/audits)"
+      - name: Bundle check (cPanel build target)
+        run: npx esbuild index.ts --bundle --platform=node --packages=external --format=esm --outfile=/tmp/ci-bundle.mjs --log-level=warning
