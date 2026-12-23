@@ -15,6 +15,8 @@ import mongoose from "mongoose";
 import fs from "fs";
 import path from "path";
 import "dotenv/config";
+import { safeContainsRegex } from "../utils/regex";
+import { cleanupRequestFiles, parseClientPathList, safeUnlinkUpload } from "../utils/uploadPaths";
 
 const router = Router();
 
@@ -494,7 +496,6 @@ router.post(
       }
 
       // Get user ID from authenticated request
-      console.log("🚗 Create car - req.user:", req.user);
       const userId = req.user?.id;
       if (!userId) {
         console.log("❌ Create car - No user ID found in request");
@@ -517,7 +518,6 @@ router.post(
         });
       }
 
-      console.log("✅ Create car - User ID:", userId);
 
       // Verify VIN if provided
       let vinData = null;
@@ -615,7 +615,7 @@ router.post(
           console.error("Error creating car:", err);
           return res.status(500).json({
             ok: false,
-            message: err?.message ?? "Erreur lors de la création de la voiture",
+            message: "Erreur lors de la création de la voiture",
           });
         });
     } catch (err: any) {
@@ -631,7 +631,7 @@ router.post(
       console.error("Error in create car:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -700,7 +700,7 @@ router.get("/my-cars", authenticateToken, requireSeller, async (req: Request, re
     console.error("Error fetching cars:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -809,7 +809,7 @@ router.get("/by-owner/:ownerId", async (req: Request, res: Response) => {
     logger.error({ err, msg: "Error fetching cars by owner" });
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -844,11 +844,11 @@ router.get("/active", async (req: Request, res: Response) => {
     }
 
     if (brand && typeof brand === 'string') {
-      query.brand = { $regex: brand, $options: 'i' };
+      { const r = safeContainsRegex(brand); if (r) query.brand = r; }
     }
 
     if (model && typeof model === 'string') {
-      query.model = { $regex: model, $options: 'i' };
+      { const r = safeContainsRegex(model); if (r) query.model = r; }
     }
 
     // Price range
@@ -895,7 +895,7 @@ router.get("/active", async (req: Request, res: Response) => {
 
     // Color filter
     if (color && typeof color === 'string') {
-      query.color = { $regex: color, $options: 'i' };
+      { const r = safeContainsRegex(color); if (r) query.color = r; }
     }
 
     // Ports filter
@@ -918,7 +918,7 @@ router.get("/active", async (req: Request, res: Response) => {
 
     // Type engine filter
     if (type_enegine && typeof type_enegine === 'string') {
-      query.type_enegine = { $regex: type_enegine, $options: 'i' };
+      { const r = safeContainsRegex(type_enegine); if (r) query.type_enegine = r; }
     }
 
     // Accident filter
@@ -932,7 +932,7 @@ router.get("/active", async (req: Request, res: Response) => {
 
     // Usedby filter
     if (usedby && typeof usedby === 'string') {
-      query.usedby = { $regex: usedby, $options: 'i' };
+      { const r = safeContainsRegex(usedby); if (r) query.usedby = r; }
     }
 
     // Parse pagination parameters
@@ -941,7 +941,7 @@ router.get("/active", async (req: Request, res: Response) => {
     
     // Check if this is a simple query that can be cached
     const isSimpleQuery = Object.keys(query).length <= 1; // Only status filter
-    const page = Math.max(1, Math.floor((paginationOptions.cursor ? 0 : 0) / (paginationOptions.limit || 20)) + 1);
+    const page = 1; // the cache only serves the first page (no cursor)
     const limit = paginationOptions.limit || 20;
     
     if (isSimpleQuery && !paginationOptions.cursor) {
@@ -1020,7 +1020,7 @@ router.get("/active", async (req: Request, res: Response) => {
     console.error("Get active cars error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -1068,7 +1068,7 @@ router.get("/verify/:id", async (req: Request, res: Response) => {
     return res.status(500).json({
       ok: false,
       verified: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -1096,7 +1096,7 @@ router.get("/:id", async (req: Request, res: Response) => {
     console.error("Error fetching car:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -1294,71 +1294,30 @@ router.put(
       // Prepare update data
       let updateData: any = {};
 
-      // Handle image updates
-      let finalImages: string[] = [];
+      // --- Image updates (C1: only paths already owned by THIS car are accepted) ---
+      const currentImages: string[] = Array.isArray(car.images) ? [...car.images] : [];
+      const owned = new Set(currentImages);
+      const hasExistingField = req.body.existingImages !== undefined;
+      const imagesToDelete = parseClientPathList(req.body.imagesToDelete).filter((p) => owned.has(p));
+      const deleteSet = new Set(imagesToDelete);
+      const keptImages = hasExistingField
+        ? parseClientPathList(req.body.existingImages).filter((p) => owned.has(p) && !deleteSet.has(p))
+        : currentImages.filter((p) => !deleteSet.has(p));
 
-      // Parse imagesToDelete and existingImages from FormData
-      let imagesToDelete: string[] = [];
-      let existingImages: string[] = [];
+      const uploadedFiles =
+        req.files && Array.isArray(req.files) ? (req.files as Express.Multer.File[]) : [];
+      const newImagePaths = uploadedFiles.map((file) => `/uploads/images/${file.filename}`);
+      const finalImages = [...new Set([...keptImages, ...newImagePaths])];
 
-      if (req.body.imagesToDelete) {
-        try {
-          imagesToDelete = typeof req.body.imagesToDelete === 'string' 
-            ? JSON.parse(req.body.imagesToDelete) 
-            : req.body.imagesToDelete;
-        } catch (err) {
-          console.error("Error parsing imagesToDelete:", err);
+      const imagesChanged = newImagePaths.length > 0 || hasExistingField || imagesToDelete.length > 0;
+      if (imagesChanged) {
+        if (finalImages.length === 0) {
+          await cleanupRequestFiles(req);
+          return res.status(400).json({
+            ok: false,
+            message: "Au moins une image est requise",
+          });
         }
-      }
-
-      if (req.body.existingImages) {
-        try {
-          existingImages = typeof req.body.existingImages === 'string'
-            ? JSON.parse(req.body.existingImages)
-            : req.body.existingImages;
-        } catch (err) {
-          console.error("Error parsing existingImages:", err);
-        }
-      }
-
-      // Delete images marked for deletion
-      if (imagesToDelete && imagesToDelete.length > 0) {
-        imagesToDelete.forEach((imagePath: string) => {
-          // Handle both absolute and relative paths
-          const relativeImagePath = imagePath.startsWith('/uploads/') 
-            ? imagePath.substring('/uploads/'.length) 
-            : imagePath.replace(/^\/uploads\//, '');
-          const fullPath = path.join(process.cwd(), 'uploads', relativeImagePath);
-          
-          if (fs.existsSync(fullPath)) {
-            try {
-              fs.unlinkSync(fullPath);
-              console.log("Deleted image:", fullPath);
-            } catch (err) {
-              console.error("Error deleting image file:", err);
-            }
-          }
-        });
-      }
-
-      // Start with existing images to keep
-      finalImages = [...existingImages];
-
-      // Add new images if uploaded
-      if (req.files && Array.isArray(req.files) && req.files.length > 0) {
-        const newImagePaths = (req.files as Express.Multer.File[]).map(
-          (file) => `/uploads/images/${file.filename}`
-        );
-        finalImages = [...finalImages, ...newImagePaths];
-      }
-
-      // If no images are being managed, keep existing images
-      if (finalImages.length === 0 && car.images && car.images.length > 0) {
-        finalImages = car.images;
-      }
-
-      // Update images array
-      if (req.files || imagesToDelete.length > 0 || existingImages.length > 0) {
         updateData.images = finalImages;
       }
 
@@ -1399,6 +1358,13 @@ router.put(
         { new: true, runValidators: true }
       );
 
+      // Remove files only after the database no longer references them.
+      if (imagesChanged) {
+        const finalSet = new Set(finalImages);
+        const removed = currentImages.filter((p) => !finalSet.has(p));
+        await Promise.all(removed.map((p) => safeUnlinkUpload(p, ["images"])));
+      }
+
       return res.status(200).json({
         ok: true,
         message: "Voiture mise à jour avec succès",
@@ -1420,7 +1386,7 @@ router.put(
       console.error("Error updating car:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -1460,22 +1426,11 @@ router.delete(
         });
       }
 
-      // Delete images from filesystem
-      if (car.images && car.images.length > 0) {
-        car.images.forEach((imagePath: string) => {
-          const fullPath = path.join(process.cwd(), imagePath);
-          if (fs.existsSync(fullPath)) {
-            try {
-              fs.unlinkSync(fullPath);
-            } catch (err) {
-              console.error("Error deleting image file:", err);
-            }
-          }
-        });
-      }
+      const imagesToRemove: string[] = Array.isArray(car.images) ? [...car.images] : [];
 
-      // Delete car
+      // Delete car first, then its files (only inside uploads/images)
       await Car.findByIdAndDelete(carId);
+      await Promise.all(imagesToRemove.map((p) => safeUnlinkUpload(p, ["images"])));
 
       return res.status(200).json({
         ok: true,
@@ -1485,7 +1440,7 @@ router.delete(
       console.error("Error deleting car:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }

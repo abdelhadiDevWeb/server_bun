@@ -18,10 +18,15 @@ import {
   progressiveAuthRateLimiter,
   emailVerificationRateLimiter,
   resendVerificationRateLimiter,
-  passwordResetRateLimiter,
+  passwordResetRequestLimiter,
+  passwordResetVerifyLimiter,
+  passwordResetSubmitLimiter,
   sanitizeInput 
 } from "../middleware/enhancedSecurity.middleware";
-import { authenticateToken } from "../middleware/auth.middleware";
+import { authenticateToken, optionalAuth } from "../middleware/auth.middleware";
+import mongoose from "mongoose";
+import { createVerificationCode, consumeVerificationCode, verifyFailureMessage } from "../services/verificationCodes";
+import { issueSession, rotateRefreshToken, revokeSession, revokeAllSessions, AuthError, type AccountType } from "../services/authTokens";
 import { logUserAction, logSecurityEvent } from "../utils/logger";
 
 const STARTER_PLAN_NAME = "Starter Plan";
@@ -146,12 +151,11 @@ import { sendPushNotification } from "../services/pushNotificationService";
 
 const router = Router();
 
-// Generate 6-digit code
-const generateCode = (): string => {
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  // Ensure it's exactly 6 digits and trim any whitespace
-  return code.trim().padStart(6, '0').slice(0, 6);
-};
+/** Dev-only convenience: expose a code in the API response ONLY with NODE_ENV=development. */
+const exposeCodeInResponse = process.env.NODE_ENV === "development";
+
+/** Equalise login timing when the account does not exist (prevents email enumeration by timing). */
+const DUMMY_BCRYPT_HASH = bcrypt.hashSync("carsure-timing-equaliser", 10);
 
 const PASSWORD_RESET_JWT_SECRET = `${AppConfig.JwtSecret}_password_reset`;
 
@@ -229,11 +233,9 @@ router.post("/register/user", authRateLimiter, validate(validationSchemas.regist
 
     // Check if email already exists in User table
     const normalizedEmail = email.toLowerCase().trim();
-    console.log(`🔍 Checking email for user registration: ${normalizedEmail}`);
     
     const existingEmailUser = await User.findOne({ email: normalizedEmail }).lean();
     if (existingEmailUser) {
-      console.log(`❌ Email already exists in User table: ${normalizedEmail}`);
       return res.status(409).json({ 
         ok: false, 
         message: "Cet email est déjà utilisé par un compte client. Veuillez utiliser un autre email ou vous connecter." 
@@ -243,14 +245,11 @@ router.post("/register/user", authRateLimiter, validate(validationSchemas.regist
     // Check if email already exists in Workshop table
     const existingEmailWorkshop = await Workshop.findOne({ email: normalizedEmail }).lean();
     if (existingEmailWorkshop) {
-      console.log(`❌ Email already exists in Workshop table: ${normalizedEmail}`);
       return res.status(409).json({ 
         ok: false, 
         message: "Cet email est déjà utilisé par un compte atelier. Veuillez utiliser un autre email ou vous connecter." 
       });
     }
-    
-    console.log(`✅ Email is available: ${normalizedEmail}`);
 
     // Check if phone already exists in User table
     const existingPhoneUser = await User.findOne({ phone: phone.trim() }).lean();
@@ -281,44 +280,14 @@ router.post("/register/user", authRateLimiter, validate(validationSchemas.regist
       // status/verfie default false
     });
 
-    // Generate and send verification code
-    const code = generateCode();
-    // Ensure code is exactly 6 digits, no spaces, no other characters
-    const cleanCode = String(code).replace(/\D/g, '').trim().padStart(6, '0').slice(0, 6);
-    
-    console.log(`📧 Generated verification code for ${email.toLowerCase()}: "${cleanCode}" (type: ${typeof cleanCode}, length: ${cleanCode.length})`);
-    
-    const verificationDoc = await EmailVerification.create({
-      email: email.toLowerCase().trim(),
-      code: cleanCode, // Store exactly as generated (6 digits only)
-      type: "user",
-      purpose: "email_verification",
-    });
-    
-    const savedCode = String(verificationDoc.code || '').replace(/\D/g, '').trim();
-    console.log(`💾 Code saved to database: "${savedCode}" (type: ${typeof savedCode}, length: ${savedCode.length})`);
-    
-    // Verify the saved code matches what we're sending
-    if (savedCode !== cleanCode) {
-      console.error(`⚠️  WARNING: Code mismatch! Generated: "${cleanCode}" vs Saved: "${savedCode}"`);
-    } else {
-      console.log(`✅ Code saved correctly: "${cleanCode}"`);
-    }
-
-    console.log(`📨 [register/user] Sending verification email to ${email}...`);
+    // Generate and send verification code (never logged)
+    const cleanCode = await createVerificationCode(email, "user", "email_verification");
     let verificationEmailSent = false;
     try {
       verificationEmailSent = await sendVerificationEmail(email, cleanCode);
-      if (!verificationEmailSent) {
-        console.error("Failed to send verification email to:", email);
-        if (process.env.NODE_ENV !== "production") {
-          console.log("⚠️  Verification code (for testing):", cleanCode);
-        }
-      } else {
-        console.log(`✅ Verification email sent to: ${email}`);
-      }
+      if (!verificationEmailSent) console.error("[register/user] verification email could not be sent");
     } catch (e) {
-      console.error("sendVerificationEmail failed:", e);
+      console.error("sendVerificationEmail failed:", (e as Error)?.message);
     }
 
     void notifyAllAdmins(
@@ -337,7 +306,7 @@ router.post("/register/user", authRateLimiter, validate(validationSchemas.regist
         : "Compte créé mais l'email de confirmation n'a pas pu être envoyé. Utilisez « Renvoyer le code » depuis la page de connexion.",
     });
   } catch (err: any) {
-    return res.status(500).json({ ok: false, message: err?.message ?? "Server error" });
+    return res.status(500).json({ ok: false, message: "Server error" });
   }
 });
 
@@ -372,11 +341,9 @@ router.post("/register/workshop", authRateLimiter, validate(validationSchemas.re
 
     // Check if email already exists in Workshop table
     const normalizedEmail = email.toLowerCase().trim();
-    console.log(`🔍 Checking email for workshop registration: ${normalizedEmail}`);
     
     const existingEmailWorkshop = await Workshop.findOne({ email: normalizedEmail }).lean();
     if (existingEmailWorkshop) {
-      console.log(`❌ Email already exists in Workshop table: ${normalizedEmail}`);
       return res.status(409).json({ 
         ok: false, 
         message: "Cet email est déjà utilisé par un compte atelier. Veuillez utiliser un autre email ou vous connecter." 
@@ -386,14 +353,11 @@ router.post("/register/workshop", authRateLimiter, validate(validationSchemas.re
     // Check if email already exists in User table
     const existingEmailUser = await User.findOne({ email: normalizedEmail }).lean();
     if (existingEmailUser) {
-      console.log(`❌ Email already exists in User table: ${normalizedEmail}`);
       return res.status(409).json({ 
         ok: false, 
         message: "Cet email est déjà utilisé par un compte client. Veuillez utiliser un autre email ou vous connecter." 
       });
     }
-    
-    console.log(`✅ Email is available: ${normalizedEmail}`);
 
     // Check if phone already exists in Workshop table
     const existingPhoneWorkshop = await Workshop.findOne({ phone: phone.trim() }).lean();
@@ -431,47 +395,20 @@ router.post("/register/workshop", authRateLimiter, validate(validationSchemas.re
       locationCountry: locationCountry ?? null,
       locationNeighborhood: locationNeighborhood ?? null,
       locationStreetLine: locationStreetLine ?? null,
-      // status/verfie default false
+      // Never trust defaults for security flags: email must be verified, badge granted by an admin.
+      status: false,
+      verfie: false,
+      certifie: false,
     });
 
-    // Generate and send verification code
-    const code = generateCode();
-    // Ensure code is exactly 6 digits, no spaces, no other characters
-    const cleanCode = String(code).replace(/\D/g, '').trim().padStart(6, '0').slice(0, 6);
-    
-    console.log(`📧 Generated verification code for ${email.toLowerCase()}: "${cleanCode}" (type: ${typeof cleanCode}, length: ${cleanCode.length})`);
-    
-    const verificationDoc = await EmailVerification.create({
-      email: email.toLowerCase().trim(),
-      code: cleanCode, // Store exactly as generated (6 digits only)
-      type: "workshop",
-      purpose: "email_verification",
-    });
-    
-    const savedCode = String(verificationDoc.code || '').replace(/\D/g, '').trim();
-    console.log(`💾 Code saved to database: "${savedCode}" (type: ${typeof savedCode}, length: ${savedCode.length})`);
-    
-    // Verify the saved code matches what we're sending
-    if (savedCode !== cleanCode) {
-      console.error(`⚠️  WARNING: Code mismatch! Generated: "${cleanCode}" vs Saved: "${savedCode}"`);
-    } else {
-      console.log(`✅ Code saved correctly: "${cleanCode}"`);
-    }
-
-    console.log(`📨 [register/workshop] Sending verification email to ${email}...`);
+    // Generate and send verification code (never logged)
+    const cleanCode = await createVerificationCode(email, "workshop", "email_verification");
     let verificationEmailSent = false;
     try {
       verificationEmailSent = await sendVerificationEmail(email, cleanCode);
-      if (!verificationEmailSent) {
-        console.error("Failed to send verification email to:", email);
-        if (process.env.NODE_ENV !== "production") {
-          console.log("⚠️  Verification code (for testing):", cleanCode);
-        }
-      } else {
-        console.log(`✅ Verification email sent to: ${email}`);
-      }
+      if (!verificationEmailSent) console.error("[register/workshop] verification email could not be sent");
     } catch (e) {
-      console.error("sendVerificationEmail failed:", e);
+      console.error("sendVerificationEmail failed:", (e as Error)?.message);
     }
 
     void notifyAllAdmins(
@@ -490,7 +427,7 @@ router.post("/register/workshop", authRateLimiter, validate(validationSchemas.re
         : "Compte créé mais l'email de confirmation n'a pas pu être envoyé. Utilisez « Renvoyer le code » depuis la page de connexion.",
     });
   } catch (err: any) {
-    return res.status(500).json({ ok: false, message: err?.message ?? "Server error" });
+    return res.status(500).json({ ok: false, message: "Server error" });
   }
 });
 
@@ -507,104 +444,18 @@ router.post("/verify-email", emailVerificationRateLimiter, validate(validationSc
       });
     }
 
-    // Normalize type: map "client" to "user" for backward compatibility
-    const normalizedType = type === "client" ? "user" : type;
-
-    // Normalize the code: remove all non-digits and ensure it's exactly 6 digits
-    const normalizedCode = String(code).replace(/\D/g, '').trim().padStart(6, '0').slice(0, 6);
-    
-    if (normalizedCode.length !== 6) {
-      return res.status(400).json({
-        ok: false,
-        message: "Le code doit contenir exactement 6 chiffres.",
-      });
+    const normalizedEmail = String(email).toLowerCase().trim();
+    const result = await consumeVerificationCode(normalizedEmail, "email_verification", code);
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, message: verifyFailureMessage(result.reason) });
     }
-
-    // Normalize email
-    const normalizedEmail = email.toLowerCase().trim();
-
-    // Debug: log what we're looking for
-    console.log(`🔍 Verifying code for ${normalizedEmail}, type: ${type} (normalized: ${normalizedType})`);
-    console.log(`   Looking for code: "${normalizedCode}" (length: ${normalizedCode.length}, type: ${typeof normalizedCode})`);
-
-    // Find all verification codes for this email and type
-    const verifications = await EmailVerification.find({
-      email: normalizedEmail,
-      type: normalizedType,
-      purpose: "email_verification",
-    });
-    
-    console.log(`   Found ${verifications.length} verification(s) in database with type: ${normalizedType}`);
-    console.log(`   Input code to verify: "${normalizedCode}" (length: ${normalizedCode.length})`);
-
-    // Find matching code by comparing normalized values
-    let verification = null;
-    
-    if (verifications.length > 0) {
-      console.log(`   📋 Comparing with stored codes:`);
-      for (const v of verifications) {
-        // Get the raw code from database and normalize it exactly like input
-        const storedCodeRaw = v.code ? String(v.code) : '';
-        const storedCodeNormalized = storedCodeRaw.replace(/\D/g, '').trim().padStart(6, '0').slice(0, 6);
-        
-        console.log(`      Code ID: ${v._id}`);
-        console.log(`      - Raw from DB: "${storedCodeRaw}"`);
-        console.log(`      - Normalized: "${storedCodeNormalized}" (length: ${storedCodeNormalized.length})`);
-        console.log(`      - Input normalized: "${normalizedCode}" (length: ${normalizedCode.length})`);
-        console.log(`      - Are they equal? ${storedCodeNormalized === normalizedCode ? '✅ YES' : '❌ NO'}`);
-        
-        // Compare normalized codes (strict equality)
-        if (storedCodeNormalized === normalizedCode) {
-          verification = v;
-          console.log(`   ✅✅✅ MATCH FOUND! Verification ID: ${v._id}`);
-          break;
-        }
-      }
-    }
-
-    // If still not found, try direct MongoDB query (in case code is stored exactly as normalized)
-    if (!verification) {
-      console.log(`   🔍 Trying direct MongoDB query with normalized code: "${normalizedCode}"`);
-      verification = await EmailVerification.findOne({
-        email: normalizedEmail,
-        code: normalizedCode,
-        type: normalizedType,
-        purpose: "email_verification",
-      });
-      if (verification) {
-        console.log(`   ✅ Direct MongoDB query match found!`);
-      }
-    }
-
-    if (!verification) {
-      console.log(`   ❌ No matching code found`);
-      return res.status(400).json({ 
-        ok: false, 
-        message: "Code invalide. Vérifiez que vous avez entré le bon code." 
-      });
-    }
-
-    // Check if code is expired
-    const now = new Date();
-    if (verification.expiresAt < now) {
-      await EmailVerification.deleteOne({ _id: verification._id });
-      return res.status(400).json({ 
-        ok: false, 
-        message: "Code expiré. Le code est valide pendant 15 minutes. Veuillez vous réinscrire." 
-      });
-    }
-
-    // Update user/workshop verfie status
-    const normalizedEmailLower = email.toLowerCase();
+    const normalizedType = result.type;
+    const normalizedEmailLower = normalizedEmail;
     if (normalizedType === "user") {
       await User.updateOne({ email: normalizedEmailLower }, { verfie: true });
-    } else if (normalizedType === "workshop") {
+    } else {
       await Workshop.updateOne({ email: normalizedEmailLower }, { verfie: true });
     }
-
-    // Delete used verification code
-    await EmailVerification.deleteOne({ _id: verification._id });
-    console.log(`✅ Email verified successfully for ${normalizedEmailLower}`);
 
     let starterResult = {
       starterPlanAssigned: false,
@@ -617,13 +468,6 @@ router.post("/verify-email", emailVerificationRateLimiter, validate(validationSc
         normalizedEmailLower,
         normalizedType === "user" ? "user" : "workshop"
       );
-      if (starterResult.starterPlanAssigned) {
-        console.log(`✅ Starter Plan auto-assigned to ${normalizedEmailLower}`);
-      } else if (starterResult.starterPlanBlocked) {
-        console.log(`ℹ️ Starter Plan is blocked — account stays inactive for ${normalizedEmailLower}`);
-      } else {
-        console.log(`ℹ️ No active Starter Plan — account stays inactive for ${normalizedEmailLower}`);
-      }
     } catch (starterErr: any) {
       console.error("Error auto-assigning Starter Plan:", starterErr);
     }
@@ -639,7 +483,7 @@ router.post("/verify-email", emailVerificationRateLimiter, validate(validationSc
     });
   } catch (err: any) {
     console.error("❌ Error verifying email:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Server error" });
+    return res.status(500).json({ ok: false, message: "Server error" });
   }
 });
 
@@ -674,32 +518,13 @@ router.post(
         });
       }
 
-      await EmailVerification.deleteMany({
-        email: normalizedEmail,
-        type: accType,
-        purpose: "email_verification",
-      });
-
-      const code = generateCode();
-      const cleanCode = String(code)
-        .replace(/\D/g, "")
-        .trim()
-        .padStart(6, "0")
-        .slice(0, 6);
-
-      await EmailVerification.create({
-        email: normalizedEmail,
-        code: cleanCode,
-        type: accType,
-        purpose: "email_verification",
-      });
-
+      const cleanCode = await createVerificationCode(normalizedEmail, accType, "email_verification");
       const emailSent = await sendVerificationEmail(normalizedEmail, cleanCode);
 
       return res.status(200).json({
         ok: true,
         sent: emailSent,
-        ...(process.env.NODE_ENV !== "production" && !emailSent
+        ...(exposeCodeInResponse && !emailSent
           ? { verificationCode: cleanCode }
           : {}),
       });
@@ -707,7 +532,7 @@ router.post(
       console.error("Resend verification error:", err);
       return res
         .status(500)
-        .json({ ok: false, message: err?.message ?? "Server error" });
+        .json({ ok: false, message: "Server error" });
     }
   }
 );
@@ -715,7 +540,7 @@ router.post(
 router.post(
   "/forgot-password/request",
   sanitizeInput,
-  passwordResetRateLimiter,
+  passwordResetRequestLimiter,
   validate(validationSchemas.forgotPasswordRequest),
   async (req: Request, res: Response) => {
     try {
@@ -727,48 +552,27 @@ router.post(
         ? await Workshop.findOne({ email: normalizedEmail }).lean()
         : null;
 
+      // Same answer whether or not the account exists (no account enumeration).
+      const genericResponse = {
+        ok: true,
+        message: "Si un compte existe pour cet email, un code de réinitialisation a été envoyé.",
+      };
       if (!userAccount && !workshopAccount) {
-        return res.status(404).json({
-          ok: false,
-          message: "Aucun compte trouvé avec cet email.",
-        });
+        return res.status(200).json(genericResponse);
       }
 
       const accountType: "user" | "workshop" = userAccount ? "user" : "workshop";
-      const code = generateCode();
-      const cleanCode = String(code).replace(/\D/g, "").trim().padStart(6, "0").slice(0, 6);
-
-      await EmailVerification.deleteMany({
-        email: normalizedEmail,
-        type: accountType,
-        purpose: "password_reset",
-      });
-
-      await EmailVerification.create({
-        email: normalizedEmail,
-        code: cleanCode,
-        type: accountType,
-        purpose: "password_reset",
-      });
-
+      const cleanCode = await createVerificationCode(normalizedEmail, accountType, "password_reset");
       const sent = await sendPasswordResetEmail(normalizedEmail, cleanCode);
       if (!sent) {
-        return res.status(500).json({
-          ok: false,
-          message: "Impossible d'envoyer le code de réinitialisation.",
-        });
+        console.error("[forgot-password] reset email could not be sent");
       }
-
-      return res.status(200).json({
-        ok: true,
-        message: "Code de réinitialisation envoyé par email.",
-        accountType,
-      });
+      return res.status(200).json(genericResponse);
     } catch (err: any) {
       console.error("Forgot password request error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Server error",
+        message: "Server error",
       });
     }
   }
@@ -777,47 +581,35 @@ router.post(
 router.post(
   "/forgot-password/verify-code",
   sanitizeInput,
-  passwordResetRateLimiter,
+  passwordResetVerifyLimiter,
   validate(validationSchemas.forgotPasswordVerifyCode),
   async (req: Request, res: Response) => {
     try {
-      const { email, code, type } = req.body;
-      const normalizedEmail = email.toLowerCase().trim();
-      const normalizedCode = String(code).replace(/\D/g, "").trim().padStart(6, "0").slice(0, 6);
-
-      const verification = await EmailVerification.findOne({
-        email: normalizedEmail,
-        type,
-        code: normalizedCode,
-        purpose: "password_reset",
-      }).sort({ createdAt: -1 });
-
-      if (!verification) {
-        return res.status(400).json({
-          ok: false,
-          message: "Code invalide.",
-        });
+      const { email, code } = req.body;
+      const normalizedEmail = String(email).toLowerCase().trim();
+      // The account type comes from the stored code, never from the client.
+      const result = await consumeVerificationCode(normalizedEmail, "password_reset", code);
+      if (!result.ok) {
+        return res.status(400).json({ ok: false, message: verifyFailureMessage(result.reason) });
+      }
+      const type = result.type;
+      const Model: any = type === "workshop" ? Workshop : User;
+      const account: any = await Model.findOne({ email: normalizedEmail }).select("tokenVersion").lean();
+      if (!account) {
+        return res.status(400).json({ ok: false, message: verifyFailureMessage("invalid") });
       }
 
-      if (verification.expiresAt < new Date()) {
-        await EmailVerification.deleteOne({ _id: verification._id });
-        return res.status(400).json({
-          ok: false,
-          message: "Code expiré.",
-        });
-      }
-
+      // Bound to the current token version → single use (the reset bumps the version).
       const resetToken = jwt.sign(
         {
           email: normalizedEmail,
           type,
           purpose: "password_reset",
+          tv: Number(account.tokenVersion ?? 0),
         },
         PASSWORD_RESET_JWT_SECRET,
-        { expiresIn: "15m" }
+        { expiresIn: "15m", algorithm: "HS256" }
       );
-
-      await EmailVerification.deleteOne({ _id: verification._id });
 
       return res.status(200).json({
         ok: true,
@@ -828,7 +620,7 @@ router.post(
       console.error("Forgot password verify code error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Server error",
+        message: "Server error",
       });
     }
   }
@@ -837,16 +629,17 @@ router.post(
 router.post(
   "/forgot-password/reset",
   sanitizeInput,
-  passwordResetRateLimiter,
+  passwordResetSubmitLimiter,
   validate(validationSchemas.forgotPasswordReset),
   async (req: Request, res: Response) => {
     try {
       const { resetToken, newPassword } = req.body;
 
-      const payload = jwt.verify(resetToken, PASSWORD_RESET_JWT_SECRET) as {
+      const payload = jwt.verify(resetToken, PASSWORD_RESET_JWT_SECRET, { algorithms: ["HS256"] }) as {
         email?: string;
         type?: "user" | "workshop";
         purpose?: string;
+        tv?: number;
       };
 
       if (!payload?.email || !payload?.type || payload.purpose !== "password_reset") {
@@ -856,26 +649,26 @@ router.post(
         });
       }
 
-      const hashedPassword = await bcrypt.hash(String(newPassword), 10);
-
-      if (payload.type === "user") {
-        const updated = await User.updateOne(
-          { email: payload.email.toLowerCase().trim() },
-          { password: hashedPassword }
-        );
-        if (!updated.matchedCount) {
-          return res.status(404).json({ ok: false, message: "Compte introuvable." });
-        }
-      } else {
-        const updated = await Workshop.updateOne(
-          { email: payload.email.toLowerCase().trim() },
-          { password: hashedPassword }
-        );
-        if (!updated.matchedCount) {
-          return res.status(404).json({ ok: false, message: "Compte introuvable." });
-        }
+      const hashedPassword = await bcrypt.hash(String(newPassword), 12);
+      const ResetModel: any = payload.type === "workshop" ? Workshop : User;
+      const target: any = await ResetModel.findOne({ email: payload.email.toLowerCase().trim() })
+        .select("_id tokenVersion")
+        .lean();
+      if (!target || Number(target.tokenVersion ?? 0) !== Number(payload.tv ?? 0)) {
+        return res.status(401).json({ ok: false, message: "Session expirée. Recommencez la réinitialisation." });
       }
-
+      // Atomic: only succeeds if the version is still the one the token was issued for.
+      const updated = await ResetModel.updateOne(
+        target.tokenVersion === undefined || target.tokenVersion === null
+          ? { _id: target._id, tokenVersion: { $in: [0, null] } }
+          : { _id: target._id, tokenVersion: target.tokenVersion },
+        { $set: { password: hashedPassword } }
+      );
+      if (!updated.modifiedCount) {
+        return res.status(401).json({ ok: false, message: "Session expirée. Recommencez la réinitialisation." });
+      }
+      // Invalidate every existing session and this reset token.
+      await revokeAllSessions(target._id.toString(), payload.type, "password_reset");
       await EmailVerification.deleteMany({
         email: payload.email.toLowerCase().trim(),
         type: payload.type,
@@ -896,7 +689,7 @@ router.post(
       console.error("Forgot password reset error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Server error",
+        message: "Server error",
       });
     }
   }
@@ -936,6 +729,7 @@ router.post("/login",
     }
 
     if (!user) {
+      await bcrypt.compare(String(password), DUMMY_BCRYPT_HASH); // equal timing
       // Log failed login attempt
       logSecurityEvent(
         'login_failed_user_not_found',
@@ -985,27 +779,11 @@ router.post("/login",
       try {
         const normalizedEmail = user.email.toLowerCase().trim();
         const verificationType = userType === "workshop" ? "workshop" : "user";
-        await EmailVerification.deleteMany({
-          email: normalizedEmail,
-          type: verificationType,
-          purpose: "email_verification",
-        });
-        const loginCode = generateCode();
-        const cleanLoginCode = String(loginCode)
-          .replace(/\D/g, "")
-          .trim()
-          .padStart(6, "0")
-          .slice(0, 6);
+        const cleanLoginCode = await createVerificationCode(normalizedEmail, verificationType, "email_verification");
         cleanLoginCodeForDev = cleanLoginCode;
-        await EmailVerification.create({
-          email: normalizedEmail,
-          code: cleanLoginCode,
-          type: verificationType,
-          purpose: "email_verification",
-        });
         verificationEmailSent = await sendVerificationEmail(normalizedEmail, cleanLoginCode);
         if (!verificationEmailSent) {
-          console.error(`Failed to send login verification email to: ${normalizedEmail}`);
+          console.error("[login] verification email could not be sent");
         }
       } catch (verificationEmailErr: any) {
         console.error("Error while resending login verification code:", verificationEmailErr);
@@ -1020,10 +798,14 @@ router.post("/login",
         message: verificationEmailSent
           ? "Votre email n'est pas encore vérifié. Un code de confirmation a été envoyé."
           : "Votre email n'est pas encore vérifié. L'envoi du code a échoué — vérifiez la configuration email du serveur ou réessayez.",
-        ...(process.env.NODE_ENV !== "production" && !verificationEmailSent && cleanLoginCodeForDev
+        ...(exposeCodeInResponse && !verificationEmailSent && cleanLoginCodeForDev
           ? { verificationCode: cleanLoginCodeForDev }
           : {}),
       });
+    }
+
+    if ((user as any).banned === true) {
+      return res.status(403).json({ ok: false, banned: true, message: "Ce compte a été suspendu." });
     }
 
     // Check if account is activated by admin (status)
@@ -1052,16 +834,11 @@ router.post("/login",
       });
     }
     
-    const token = jwt.sign(
-      {
-        id: userId,
-        email: user.email,
-        type: userType,
-        role: userRole, // Include role in token
-      },
-      AppConfig.JwtSecret,
-      { expiresIn: "7d" }
-    );
+    // Server-side session + rotating refresh token (H2). `token` keeps its old shape.
+    const { token, refreshToken, refreshExpiresAt } = await issueSession(user as any, userType as AccountType, {
+      userAgent: String(req.headers["user-agent"] || ""),
+      ip: req.ip,
+    });
 
     // Log successful login
     logUserAction(
@@ -1077,8 +854,8 @@ router.post("/login",
       req.logger
     );
 
-    // Remove password from response
-    const { password: _, ...userWithoutPassword } = user;
+    // Remove secrets from response
+    const { password: _, tokenVersion: _tv, pushToken: _pt, deviceId: _di, ...userWithoutPassword } = user as any;
 
     // For workshops, add workshopType field and set type to "workshop"
     let userResponse = userWithoutPassword;
@@ -1096,20 +873,22 @@ router.post("/login",
       ok: true,
       message: "Connexion réussie",
       token,
+      refreshToken,
+      refreshExpiresAt,
       user: userResponse,
       type: userType,
       role: userRole, // Include role in response
     });
   } catch (err: any) {
-    console.error("Login error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    console.error("Login error:", err?.message);
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
 // Logout endpoint
 // Get current user endpoint
 // Get user by ID (public endpoint)
-router.get("/user/:id", async (req: Request, res: Response) => {
+router.get("/user/:id", optionalAuth, async (req: Request, res: Response) => {
   try {
     const userId = String(req.params.id || '').trim();
 
@@ -1120,9 +899,16 @@ router.get("/user/:id", async (req: Request, res: Response) => {
       });
     }
 
-    const user = await User.findById(userId).select('-password').lean();
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ ok: false, message: "ID utilisateur invalide" });
+    }
 
-    if (!user) {
+    const user: any = await User.findById(userId)
+      .select("firstName lastName email phone certifie role profileImage createdAt")
+      .lean();
+
+    // Admin accounts are never exposed through the public profile endpoint.
+    if (!user || user.role === "admin") {
       return res.status(404).json({
         ok: false,
         message: "Utilisateur non trouvé",
@@ -1131,23 +917,23 @@ router.get("/user/:id", async (req: Request, res: Response) => {
 
     return res.status(200).json({
       ok: true,
+      // H1: contact details only for signed-in users (buyers contacting a seller).
       user: {
         _id: user._id?.toString(),
         id: user._id?.toString(),
         firstName: user.firstName,
         lastName: user.lastName,
-        email: user.email,
-        phone: user.phone,
-        status: user.status,
-        role: user.role,
         certifie: user.certifie,
+        profileImage: user.profileImage ?? null,
+        createdAt: user.createdAt,
+        ...(req.user ? { email: user.email, phone: user.phone } : {}),
       },
     });
   } catch (err: any) {
     console.error("Get user by ID error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -1240,7 +1026,7 @@ router.get("/me", authenticateToken, async (req: Request, res: Response) => {
     console.error("Get user error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -1526,7 +1312,7 @@ router.put(
       console.error("Update profile error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -1587,13 +1373,24 @@ router.put(
         }
 
         // Hash new password
-        const hashedPassword = await bcrypt.hash(newPassword, 10);
+        const hashedPassword = await bcrypt.hash(newPassword, 12);
         user.password = hashedPassword;
         await user.save();
+
+        // Invalidate every session (other devices included), then give this device a fresh one.
+        await revokeAllSessions(userId, "user", "password_change");
+        const freshUser = await User.findById(userId).lean();
+        const session = await issueSession(freshUser as any, "user", {
+          userAgent: String(req.headers["user-agent"] || ""),
+          ip: req.ip,
+        });
 
         return res.status(200).json({
           ok: true,
           message: "Mot de passe modifié avec succès",
+          token: session.token,
+          refreshToken: session.refreshToken,
+          refreshExpiresAt: session.refreshExpiresAt,
         });
       } else if (userType === "workshop") {
         const workshop = await Workshop.findById(userId);
@@ -1614,13 +1411,24 @@ router.put(
         }
 
         // Hash new password
-        const hashedPassword = await bcrypt.hash(newPassword, 10);
+        const hashedPassword = await bcrypt.hash(newPassword, 12);
         workshop.password = hashedPassword;
         await workshop.save();
+
+        // Invalidate every session (other devices included), then give this device a fresh one.
+        await revokeAllSessions(userId, "workshop", "password_change");
+        const freshWorkshop = await Workshop.findById(userId).lean();
+        const session = await issueSession(freshWorkshop as any, "workshop", {
+          userAgent: String(req.headers["user-agent"] || ""),
+          ip: req.ip,
+        });
 
         return res.status(200).json({
           ok: true,
           message: "Mot de passe modifié avec succès",
+          token: session.token,
+          refreshToken: session.refreshToken,
+          refreshExpiresAt: session.refreshExpiresAt,
         });
       }
 
@@ -1632,23 +1440,48 @@ router.put(
       console.error("Change password error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
 );
 
+// Exchange a refresh token for a new token pair (rotation + reuse detection).
+router.post("/refresh", authRateLimiter, async (req: Request, res: Response) => {
+  try {
+    const pair = await rotateRefreshToken(String(req.body?.refreshToken ?? ""));
+    return res.status(200).json({ ok: true, ...pair });
+  } catch (err: any) {
+    if (err instanceof AuthError) {
+      return res.status(err.status).json({ ok: false, message: err.message, code: err.code });
+    }
+    console.error("Refresh error:", err?.message);
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
+  }
+});
+
+// Log out every device of this account.
+router.post("/logout-all", authenticateToken, async (req: Request, res: Response) => {
+  try {
+    await revokeAllSessions(req.user!.id, req.user!.type as AccountType, "logout_all");
+    return res.status(200).json({ ok: true, message: "Déconnecté de tous les appareils" });
+  } catch (err: any) {
+    console.error("Logout-all error:", err?.message);
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
+  }
+});
+
 router.post("/logout", authenticateToken, async (req: Request, res: Response) => {
   try {
-    // For JWT tokens, logout is mainly handled client-side by removing the token
-    // This endpoint can be used for logging purposes or future token blacklisting
+    // Revoke this session server-side: the token stops working immediately.
+    if (req.user?.sid) await revokeSession(req.user.sid, "logout");
     return res.status(200).json({
       ok: true,
       message: "Déconnexion réussie",
     });
   } catch (err: any) {
     console.error("Logout error:", err);
-    return res.status(500).json({ ok: false, message: err?.message ?? "Erreur serveur" });
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 

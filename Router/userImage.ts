@@ -5,6 +5,7 @@ import { uploadUserImageSingle } from "../middleware/upload.middleware";
 import { UserImage } from "../Models/UserImage";
 import fs from "fs";
 import path from "path";
+import { safeUnlinkUpload } from "../utils/uploadPaths";
 
 const router = Router();
 
@@ -38,7 +39,7 @@ router.post("/batch", async (req: Request, res: Response) => {
     console.error("Batch get user images error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -65,7 +66,7 @@ router.get("/:ownerId", async (req: Request, res: Response) => {
     console.error("Get user image error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -112,18 +113,7 @@ router.post(
       if (existingImage) {
         // Delete old image file
         const oldImagePath = existingImage.image;
-        const relativeImagePath = oldImagePath.startsWith('/uploads/users_images/')
-          ? oldImagePath.substring('/uploads/users_images/'.length)
-          : oldImagePath.replace(/^\/uploads\/users_images\//, '');
-        const fullPath = path.join(process.cwd(), 'uploads', 'users_images', relativeImagePath);
-        
-        if (fs.existsSync(fullPath)) {
-          try {
-            fs.unlinkSync(fullPath);
-          } catch (err) {
-            console.error("Error deleting old image file:", err);
-          }
-        }
+        await safeUnlinkUpload(oldImagePath, ["users_images"]);
 
         // Update existing image
         existingImage.image = imagePath;
@@ -165,7 +155,7 @@ router.post(
       console.error("Upload user image error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -197,18 +187,7 @@ router.delete(
 
       // Delete image file from filesystem
       const imagePath = userImage.image;
-      const relativeImagePath = imagePath.startsWith('/uploads/users_images/')
-        ? imagePath.substring('/uploads/users_images/'.length)
-        : imagePath.replace(/^\/uploads\/users_images\//, '');
-      const fullPath = path.join(process.cwd(), 'uploads', 'users_images', relativeImagePath);
-
-      if (fs.existsSync(fullPath)) {
-        try {
-          fs.unlinkSync(fullPath);
-        } catch (err) {
-          console.error("Error deleting image file:", err);
-        }
-      }
+      await safeUnlinkUpload(imagePath, ["users_images"]);
 
       // Delete from database
       await UserImage.findByIdAndDelete(userImage._id);
@@ -221,7 +200,7 @@ router.delete(
       console.error("Delete user image error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }

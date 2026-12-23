@@ -12,6 +12,7 @@ import { uploadRdvImagesMultiple, uploadRdvPdfSingle } from "../middleware/uploa
 import fs from "fs";
 import path from "path";
 import QRCode from "qrcode";
+import { safeUnlinkUpload } from "../utils/uploadPaths";
 
 const router = Router();
 
@@ -152,7 +153,7 @@ router.get(
       console.error("Get available times error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -316,7 +317,7 @@ router.post(
       console.error("Create appointment error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -363,7 +364,7 @@ router.get(
       console.error("Get appointments error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -540,7 +541,7 @@ router.put(
       console.error("Reschedule appointment error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   },
@@ -610,7 +611,7 @@ router.delete(
       console.error("Delete seller appointment error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   },
@@ -630,15 +631,18 @@ router.get(
         });
       }
 
-      const carIdObjectId = mongoose.Types.ObjectId.isValid(carId) 
-        ? new mongoose.Types.ObjectId(carId) 
-        : carId;
+      if (!mongoose.Types.ObjectId.isValid(carId)) {
+        return res.status(400).json({ ok: false, message: "ID de voiture invalide" });
+      }
+      const carIdObjectId = new mongoose.Types.ObjectId(carId);
 
+      // Public car history: no owner id, no workshop contact data.
       const appointments = await RendezVousWorkshop.find({ 
         id_car: carIdObjectId,
         status: 'finish' // Only return finished appointments
       })
-        .populate('id_workshop', 'name email phone adr certifie')
+        .select("id_workshop id_car date time status images rapport_pdf createdAt")
+        .populate('id_workshop', 'name adr certifie profileImage')
         .populate('id_car', 'brand model year')
         .sort({ date: -1, time: -1 })
         .lean();
@@ -651,10 +655,10 @@ router.get(
         })),
       });
     } catch (err: any) {
-      console.error("Get car appointments error:", err);
+      console.error("Get car appointments error:", err?.message);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -693,7 +697,7 @@ router.get(
       console.error("Get workshop appointments error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -869,7 +873,7 @@ router.put(
       console.error("Update appointment status error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -985,7 +989,7 @@ router.post(
       console.error("Upload images error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -1065,19 +1069,7 @@ router.post(
 
       // Delete old PDF if exists
       if (appointment.rapport_pdf) {
-        const oldPdfPath = appointment.rapport_pdf;
-        const relativePdfPath = oldPdfPath.startsWith('/uploads/rdv_pdf/')
-          ? oldPdfPath.substring('/uploads/rdv_pdf/'.length)
-          : oldPdfPath.replace(/^\/uploads\/rdv_pdf\//, '');
-        const fullPath = path.join(process.cwd(), 'uploads', 'rdv_pdf', relativePdfPath);
-        
-        if (fs.existsSync(fullPath)) {
-          try {
-            fs.unlinkSync(fullPath);
-          } catch (err) {
-            console.error("Error deleting old PDF file:", err);
-          }
-        }
+        await safeUnlinkUpload(appointment.rapport_pdf, ["rdv_pdf"]);
       }
 
       // Update PDF path
@@ -1103,7 +1095,7 @@ router.post(
       console.error("Upload PDF error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -1153,18 +1145,7 @@ router.delete(
 
       // Delete image file
       const imagePath = appointment.images[imageIndex];
-      const relativeImagePath = imagePath.startsWith('/uploads/rdv_images/')
-        ? imagePath.substring('/uploads/rdv_images/'.length)
-        : imagePath.replace(/^\/uploads\/rdv_images\//, '');
-      const fullPath = path.join(process.cwd(), 'uploads', 'rdv_images', relativeImagePath);
-
-      if (fs.existsSync(fullPath)) {
-        try {
-          fs.unlinkSync(fullPath);
-        } catch (err) {
-          console.error("Error deleting image file:", err);
-        }
-      }
+      await safeUnlinkUpload(imagePath, ["rdv_images"]);
 
       // Remove image from array
       appointment.images.splice(imageIndex, 1);
@@ -1179,7 +1160,7 @@ router.delete(
       console.error("Delete image error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }
@@ -1294,7 +1275,7 @@ router.post(
       console.error("Check expired appointments error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }

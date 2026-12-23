@@ -235,8 +235,6 @@ router.get("/my-chats", authenticateToken, async (req: Request, res: Response) =
       return res.status(401).json({ ok: false, message: "Non authentifié" });
     }
 
-    console.log("Fetching chats for user:", userId);
-
     const userObjectId = toObjectId(userId);
     const chats = await ChatModel.find({
       $or: [{ id_user1: userObjectId }, { id_user2: userObjectId }],
@@ -244,8 +242,6 @@ router.get("/my-chats", authenticateToken, async (req: Request, res: Response) =
       .populate('id_user1', 'firstName lastName email profileImage')
       .populate('id_user2', 'firstName lastName email profileImage')
       .sort({ updatedAt: -1 });
-
-    console.log(`Found ${chats.length} chats for user ${userId}`);
 
     const pairMap = new Map<string, any[]>();
     for (const chat of chats) {
@@ -272,68 +268,70 @@ router.get("/my-chats", authenticateToken, async (req: Request, res: Response) =
           .sort({ updatedAt: -1 })
       : chats;
 
-    // Get last message and unread count for each chat
-    const chatsWithLastMessage = await Promise.all(
-      refreshedChats.map(async (chat) => {
-        // Convert both to string for comparison
-        const user1Id = chat.id_user1._id ? chat.id_user1._id.toString() : chat.id_user1.toString();
-        const user2Id = chat.id_user2._id ? chat.id_user2._id.toString() : chat.id_user2.toString();
-        const currentUserId = userId.toString();
+    // Last message + unread count for every chat in 2 aggregate queries (was 2 queries per chat).
+    const chatIds = refreshedChats.map((c) => c._id);
+    const currentUserId = userId.toString();
+    const [lastMessagesAgg, unreadAgg] = await Promise.all([
+      MessageModel.aggregate([
+        { $match: { id_Chat: { $in: chatIds } } },
+        { $sort: { id_Chat: 1, createdAt: -1 } },
+        { $group: { _id: "$id_Chat", doc: { $first: "$$ROOT" } } },
+      ]),
+      MessageModel.aggregate([
+        { $match: { id_Chat: { $in: chatIds }, id_reciver: userObjectId, read: false } },
+        { $group: { _id: "$id_Chat", count: { $sum: 1 } } },
+      ]),
+    ]);
+    const senderIds = [...new Set(lastMessagesAgg.map((m: any) => String(m.doc.id_sender)))];
+    const senders = senderIds.length
+      ? await User.find({ _id: { $in: senderIds } }).select("firstName lastName").lean()
+      : [];
+    const senderById = new Map(senders.map((u: any) => [String(u._id), u]));
+    const lastByChat = new Map(lastMessagesAgg.map((m: any) => [String(m._id), m.doc]));
+    const unreadByChat = new Map(unreadAgg.map((u: any) => [String(u._id), u.count as number]));
 
-        // Get last message
-        const lastMessage = await MessageModel.findOne({ id_Chat: chat._id })
-          .sort({ createdAt: -1 })
-          .populate('id_sender', 'firstName lastName email profileImage');
+    const chatsWithLastMessage = refreshedChats.map((chat: any) => {
+      const user1Id = chat.id_user1._id ? chat.id_user1._id.toString() : chat.id_user1.toString();
+      const user2Id = chat.id_user2._id ? chat.id_user2._id.toString() : chat.id_user2.toString();
 
-        // Determine the other user (the one who is NOT the current user)
-        let otherUser;
-        if (user1Id === currentUserId) {
-          otherUser = chat.id_user2;
-        } else if (user2Id === currentUserId) {
-          otherUser = chat.id_user1;
-        } else {
-          // This shouldn't happen, but handle it gracefully
-          console.warn(`User ${currentUserId} not found in chat ${chat._id}`);
-          return null;
-        }
+      let otherUser;
+      if (user1Id === currentUserId) {
+        otherUser = chat.id_user2;
+      } else if (user2Id === currentUserId) {
+        otherUser = chat.id_user1;
+      } else {
+        return null;
+      }
+      if (!otherUser || !otherUser._id) {
+        return null; // other account deleted
+      }
 
-        // Skip if otherUser is not populated properly
-        if (!otherUser || !otherUser._id) {
-          console.warn(`Other user not found for chat ${chat._id}`);
-          return null;
-        }
+      const last = lastByChat.get(String(chat._id));
+      const sender: any = last ? senderById.get(String(last.id_sender)) : null;
 
-        // Get unread count - messages where current user is receiver and read: false
-        const unreadMessageCount = await MessageModel.countDocuments({
-          id_Chat: chat._id,
-          id_reciver: currentUserId,
-          read: false
-        });
-
-        return {
-          id: chat.id,
-          otherUser: {
-            id: otherUser._id ? otherUser._id.toString() : otherUser.toString(),
-            firstName: otherUser.firstName || '',
-            lastName: otherUser.lastName || '',
-            email: otherUser.email || '',
-            profileImage: otherUser.profileImage || null
+      return {
+        id: chat.id,
+        otherUser: {
+          id: otherUser._id ? otherUser._id.toString() : otherUser.toString(),
+          firstName: otherUser.firstName || '',
+          lastName: otherUser.lastName || '',
+          email: otherUser.email || '',
+          profileImage: otherUser.profileImage || null
+        },
+        lastMessage: last ? {
+          id: String(last._id),
+          message: last.message,
+          id_sender: {
+            id: String(last.id_sender),
+            firstName: sender?.firstName || '',
+            lastName: sender?.lastName || ''
           },
-          lastMessage: lastMessage ? {
-            id: lastMessage.id,
-            message: lastMessage.message,
-            id_sender: {
-              id: lastMessage.id_sender._id ? lastMessage.id_sender._id.toString() : lastMessage.id_sender.toString(),
-              firstName: lastMessage.id_sender.firstName || '',
-              lastName: lastMessage.id_sender.lastName || ''
-            },
-            createdAt: lastMessage.createdAt
-          } : null,
-          unreadCount: unreadMessageCount, // Use actual unread message count (read: false)
-          updatedAt: chat.updatedAt
-        };
-      })
-    );
+          createdAt: last.createdAt
+        } : null,
+        unreadCount: unreadByChat.get(String(chat._id)) ?? 0,
+        updatedAt: chat.updatedAt
+      };
+    });
 
     const validChats = chatsWithLastMessage.filter((chat) => chat !== null);
 
@@ -363,19 +361,19 @@ router.get("/my-chats", authenticateToken, async (req: Request, res: Response) =
       (a, b) => new Date(b!.updatedAt).getTime() - new Date(a!.updatedAt).getTime()
     );
 
-    console.log(`Returning ${dedupedChats.length} valid chats`);
-
     return res.json({
       ok: true,
       chats: dedupedChats,
     });
   } catch (error: any) {
-    console.error("Error getting user chats:", error);
-    return res.status(500).json({ ok: false, message: "Erreur serveur", error: error.message });
+    console.error("Error getting user chats:", error?.message);
+    return res.status(500).json({ ok: false, message: "Erreur serveur" });
   }
 });
 
 // Send a message
+const MAX_CHAT_MESSAGE_LENGTH = 4000;
+
 router.post("/send-message", 
   messagingRateLimiter, 
   authenticateToken, 
@@ -393,6 +391,24 @@ router.post("/send-message",
 
     if (!id_Chat || !message || !id_reciver) {
       return res.status(400).json({ ok: false, message: "Tous les champs sont requis" });
+    }
+
+    if (
+      typeof message !== "string" ||
+      typeof id_reciver !== "string" ||
+      !mongoose.Types.ObjectId.isValid(String(id_Chat)) ||
+      !mongoose.Types.ObjectId.isValid(id_reciver) ||
+      (messageId !== undefined && (typeof messageId !== "string" || messageId.length > 100))
+    ) {
+      return res.status(400).json({ ok: false, message: "Requête invalide" });
+    }
+
+    if (message.length > MAX_CHAT_MESSAGE_LENGTH) {
+      return res.status(400).json({ ok: false, message: `Message trop long (max ${MAX_CHAT_MESSAGE_LENGTH} caractères)` });
+    }
+
+    if (id_reciver === userId) {
+      return res.status(400).json({ ok: false, message: "Destinataire invalide" });
     }
 
     if (!message.trim()) {

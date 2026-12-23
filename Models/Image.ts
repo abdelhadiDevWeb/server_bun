@@ -16,7 +16,7 @@ ImageSchema.virtual("id").get(function (this: any) {
 ImageSchema.set("toJSON", {
   virtuals: true,
   versionKey: false,
-  transform: (_doc, ret) => {
+  transform: (_doc, ret: any) => {
     delete ret._id;
     return ret;
   },

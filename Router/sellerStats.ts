@@ -147,7 +147,7 @@ router.get(
       console.error("Get seller statistics error:", err);
       return res.status(500).json({
         ok: false,
-        message: err?.message ?? "Erreur serveur",
+        message: "Erreur serveur",
       });
     }
   }

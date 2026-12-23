@@ -34,7 +34,11 @@ const createSponsorSchema = Joi.object({
       "any.required": "La voiture est requise",
       "string.base": "id_car invalide",
     }),
-  id_abonnement: Joi.string().optional(),
+  id_abonnement: Joi.string().hex().length(24).required().messages({
+    "any.required": "Le plan de sponsoring est requis",
+    "string.length": "id_abonnement invalide",
+    "string.hex": "id_abonnement invalide",
+  }),
   duration: Joi.number().integer().min(1).max(365).optional().messages({
     "number.min": "La durée doit être d'au moins 1 jour",
     "number.max": "La durée ne peut pas dépasser 365 jours",
@@ -84,33 +88,45 @@ async function expireOverdueSponsors<T extends { _id: mongoose.Types.ObjectId; s
 
 async function activateSponsorAfterPayment(
   sponsorId: string,
-  checkoutId?: string
+  checkoutId?: string,
+  expectedAmount?: number
 ): Promise<{ ok: true; alreadyPaid: boolean } | { ok: false; message: string }> {
   if (!mongoose.Types.ObjectId.isValid(sponsorId)) {
     return { ok: false, message: "Sponsor invalide" };
   }
 
-  const sponsor = await Sponsor.findById(sponsorId);
+  const sponsor: any = await Sponsor.findById(sponsorId).lean();
   if (!sponsor) {
     return { ok: false, message: "Sponsor non trouvé" };
   }
-
-  if (sponsor.payment_status === "paid" && sponsor.status === true) {
+  if (sponsor.payment_status === "paid") {
     return { ok: true, alreadyPaid: true };
+  }
+  // A paid checkout can only activate the sponsor it was created for.
+  if (sponsor.chargily_checkout_id && checkoutId && sponsor.chargily_checkout_id !== checkoutId) {
+    return { ok: false, message: "Checkout ne correspondant pas au sponsor" };
+  }
+  if (expectedAmount !== undefined && Math.round(expectedAmount) < Math.round(Number(sponsor.price))) {
+    return { ok: false, message: "Montant payé insuffisant" };
   }
 
   const now = new Date();
-  sponsor.start_date = now;
-  sponsor.end_date = new Date(now.getTime() + sponsor.duration * DAY_MS);
-  sponsor.status = true;
-  sponsor.payment_status = "paid";
-  sponsor.paid_at = now;
-  if (checkoutId) {
-    sponsor.chargily_checkout_id = checkoutId;
-  }
-  await sponsor.save();
-
-  return { ok: true, alreadyPaid: false };
+  // Atomic + idempotent: only the first confirmation (webhook OR status poll) activates.
+  const updated = await Sponsor.findOneAndUpdate(
+    { _id: sponsorId, payment_status: { $ne: "paid" } },
+    {
+      $set: {
+        start_date: now,
+        end_date: new Date(now.getTime() + Number(sponsor.duration) * DAY_MS),
+        status: true,
+        payment_status: "paid",
+        paid_at: now,
+        ...(checkoutId ? { chargily_checkout_id: checkoutId } : {}),
+      },
+    },
+    { new: true }
+  );
+  return { ok: true, alreadyPaid: !updated };
 }
 
 /** Confirm payment with Chargily API, then activate only if checkout is paid. */
@@ -137,7 +153,7 @@ async function syncSponsorPaymentFromChargily(
 
   const status = String(checkout.status || "").toLowerCase();
   if (status === "paid") {
-    const result = await activateSponsorAfterPayment(sponsorId, checkout.id);
+    const result = await activateSponsorAfterPayment(sponsorId, checkout.id, Number(checkout.amount));
     return { synced: true, paid: result.ok };
   }
 
@@ -190,7 +206,7 @@ router.get("/plans", async (_req: Request, res: Response) => {
     console.error("Get sponsor plans error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -275,7 +291,7 @@ router.get("/sponsorable-cars", authenticateToken, async (req: Request, res: Res
     console.error("Get sponsorable cars error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -313,41 +329,27 @@ router.post("/create", authenticateToken, async (req: Request, res: Response) =>
       });
     }
 
-    const { id_car, id_abonnement, start_date } = value as {
-      id_car: string;
-      id_abonnement?: string;
-      duration?: number;
-      price?: number;
-      start_date?: Date;
-    };
-    let { duration, price } = value as { duration?: number; price?: number };
+    // C3: price and duration come ONLY from the plan stored in the database.
+    // Any duration / price / start_date sent by the client is ignored.
+    const { id_car, id_abonnement } = value as { id_car: string; id_abonnement: string };
 
     if (!mongoose.Types.ObjectId.isValid(id_car)) {
       return res.status(400).json({ ok: false, message: "id_car invalide" });
     }
-
-    // 1. If a plan is supplied, it's the source of truth for duration + price.
-    if (id_abonnement) {
-      if (!mongoose.Types.ObjectId.isValid(id_abonnement)) {
-        return res.status(400).json({ ok: false, message: "id_abonnement invalide" });
-      }
-      const plan = await AbonnementSponsor.findById(id_abonnement).lean();
-      if (!plan) {
-        return res.status(404).json({ ok: false, message: "Plan d'abonnement introuvable" });
-      }
-      duration = (plan as any).duration;
-      price = (plan as any).price;
+    if (!mongoose.Types.ObjectId.isValid(id_abonnement)) {
+      return res.status(400).json({ ok: false, message: "id_abonnement invalide" });
     }
-
-    if (typeof duration !== "number" || duration < 1) {
-      return res.status(400).json({
-        ok: false,
-        message: "Durée invalide ou manquante",
-      });
+    const plan: any = await AbonnementSponsor.findById(id_abonnement).lean();
+    if (!plan) {
+      return res.status(404).json({ ok: false, message: "Plan d'abonnement introuvable" });
     }
-    if (typeof price !== "number" || price < 0) {
-      // Legacy callers may not send price — default to 0 silently.
-      price = 0;
+    const duration = Number(plan.duration);
+    const price = Number(plan.price);
+    if (!Number.isInteger(duration) || duration < 1 || duration > 365) {
+      return res.status(400).json({ ok: false, message: "Plan invalide (durée)" });
+    }
+    if (!Number.isFinite(price) || price < 0) {
+      return res.status(400).json({ ok: false, message: "Plan invalide (prix)" });
     }
 
     // 2. Verify the car exists and belongs to the requesting user.
@@ -381,10 +383,8 @@ router.post("/create", authenticateToken, async (req: Request, res: Response) =>
       id_car,
       id_owner: userId,
       // Dates are set when payment is confirmed (or immediately for free sponsors).
-      start_date: requiresPayment ? now : start_date ? new Date(start_date) : now,
-      end_date: requiresPayment
-        ? now
-        : new Date((start_date ? new Date(start_date) : now).getTime() + duration * DAY_MS),
+      start_date: now,
+      end_date: requiresPayment ? now : new Date(now.getTime() + duration * DAY_MS),
       duration,
       price,
       status: false,
@@ -393,9 +393,8 @@ router.post("/create", authenticateToken, async (req: Request, res: Response) =>
     });
 
     if (!requiresPayment) {
+      // Only an administrator-defined free plan (price 0) activates without payment.
       sponsor.status = true;
-      sponsor.start_date = start_date ? new Date(start_date) : now;
-      sponsor.end_date = new Date(sponsor.start_date.getTime() + duration * DAY_MS);
     }
 
     await sponsor.save();
@@ -419,7 +418,7 @@ router.post("/create", authenticateToken, async (req: Request, res: Response) =>
     console.error("Create sponsor error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -576,7 +575,7 @@ router.post("/payment/create-checkout", authenticateToken, async (req: Request, 
     console.error("Create sponsor checkout error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur lors de la création du paiement",
+      message: "Erreur lors de la création du paiement",
     });
   }
 });
@@ -629,7 +628,7 @@ router.get("/payment/status/:id", authenticateToken, async (req: Request, res: R
     console.error("Sponsor payment status error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -654,8 +653,9 @@ export async function handleChargilySponsorWebhook(req: Request, res: Response) 
 
     const event = JSON.parse(rawBody.toString("utf8")) as {
       type?: string;
-      data?: { id?: string; metadata?: Record<string, string> | null };
+      data?: { id?: string; amount?: number; metadata?: Record<string, string> | null };
     };
+    const paidAmount = typeof event.data?.amount === "number" ? event.data.amount : undefined;
 
     const checkoutId = event.data?.id;
     const sponsorId =
@@ -664,13 +664,17 @@ export async function handleChargilySponsorWebhook(req: Request, res: Response) 
       null;
 
     if (event.type === "checkout.paid") {
+      let result: Awaited<ReturnType<typeof activateSponsorAfterPayment>> | null = null;
       if (sponsorId) {
-        await activateSponsorAfterPayment(sponsorId, checkoutId);
+        result = await activateSponsorAfterPayment(sponsorId, checkoutId, paidAmount);
       } else if (checkoutId) {
         const sponsor = await Sponsor.findOne({ chargily_checkout_id: checkoutId });
         if (sponsor) {
-          await activateSponsorAfterPayment(sponsor._id.toString(), checkoutId);
+          result = await activateSponsorAfterPayment(sponsor._id.toString(), checkoutId, paidAmount);
         }
+      }
+      if (result && !result.ok) {
+        console.error("[chargily webhook] activation refused:", result.message);
       }
     } else if (
       event.type === "checkout.failed" ||
@@ -746,7 +750,7 @@ router.get("/my-sponsors", authenticateToken, async (req: Request, res: Response
     console.error("Get my sponsors error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });
@@ -791,7 +795,7 @@ router.patch("/:id/cancel", authenticateToken, async (req: Request, res: Respons
     console.error("Cancel sponsor error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });

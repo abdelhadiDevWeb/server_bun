@@ -87,8 +87,8 @@ export const progressiveAuthRateLimiter = createRateLimiter({
  * Rate limiter for email verification
  */
 export const emailVerificationRateLimiter = createRateLimiter({
-  windowMs: 5 * 60 * 1000, // 5 minutes
-  max: 3, // 3 verification attempts per 5 minutes
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10, // per IP; each code is also destroyed after 5 wrong guesses (verificationCodes.ts)
   message: "Trop de tentatives de vérification. Veuillez réessayer dans 5 minutes.",
 });
 
@@ -107,8 +107,33 @@ export const resendVerificationRateLimiter = createRateLimiter({
   },
 });
 
+const emailKey = (req: Request) =>
+  `${req.ip}:${String((req.body as { email?: string } | undefined)?.email || "").toLowerCase().trim()}`;
+
+/** Password reset step 1 (send code): per IP + email, so shared IPs (CGNAT) don't block each other. */
+export const passwordResetRequestLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  message: "Trop de demandes de réinitialisation. Veuillez réessayer dans 1 heure.",
+  keyGenerator: emailKey,
+});
+
+/** Password reset step 2 (check code). Each code also dies after 5 wrong guesses. */
+export const passwordResetVerifyLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: "Trop de tentatives. Veuillez réessayer dans 15 minutes.",
+});
+
+/** Password reset step 3 (set new password with the short-lived reset token). */
+export const passwordResetSubmitLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: "Trop de tentatives. Veuillez réessayer dans 15 minutes.",
+});
+
 /**
- * Rate limiter for password reset requests
+ * Rate limiter for password reset requests (legacy, combined — kept for compatibility)
  */
 export const passwordResetRateLimiter = createRateLimiter({
   windowMs: 60 * 60 * 1000, // 1 hour
@@ -119,6 +144,16 @@ export const passwordResetRateLimiter = createRateLimiter({
 /**
  * Rate limiter for car creation
  */
+/**
+ * Geocoding / Places proxy (paid Google Maps quota). The general limiter skips these routes,
+ * so they get their own per-IP budget. Override with GEOCODE_RATE_LIMIT_PER_MIN.
+ */
+export const geocodeRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: Number(process.env.GEOCODE_RATE_LIMIT_PER_MIN) || 40,
+  message: "Trop de recherches d'adresse. Veuillez patienter une minute.",
+});
+
 export const carCreationRateLimiter = createRateLimiter({
   windowMs: 5 * 60 * 1000, // 5 minutes
   max: 3, // 3 car creations per 5 minutes

@@ -42,7 +42,7 @@ router.get("/", async (req: Request, res: Response) => {
     console.error("Get statistics error:", err);
     return res.status(500).json({
       ok: false,
-      message: err?.message ?? "Erreur serveur",
+      message: "Erreur serveur",
     });
   }
 });

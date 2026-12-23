@@ -16,7 +16,7 @@ ColorSchema.virtual("id").get(function (this: { _id: mongoose.Types.ObjectId }) 
 ColorSchema.set("toJSON", {
   virtuals: true,
   versionKey: false,
-  transform: (_doc, ret) => {
+  transform: (_doc, ret: any) => {
     delete (ret as { _id?: unknown })._id;
     return ret;
   },
